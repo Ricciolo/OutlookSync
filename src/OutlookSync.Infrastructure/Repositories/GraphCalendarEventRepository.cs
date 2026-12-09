@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Identity.Client;
 using OutlookSync.Domain.Aggregates;
@@ -264,10 +265,11 @@ public sealed class GraphCalendarEventRepository(Credential credential, HttpClie
         JsonObject? calendar = await SendAsync(HttpMethod.Get, $"me/calendars/{Escape(externalId)}?$select=id", null, cancellationToken, allowNotFound: true, allowLegacyCalendarId: true).ConfigureAwait(false);
         if (calendar == null)
         {
-            JsonObject request = new() { ["inputIds"] = new JsonArray(externalId), ["sourceIdType"] = "ewsId", ["targetIdType"] = "restImmutableEntryId" };
+            JsonObject request = new() { ["inputIds"] = new JsonArray(externalId), ["sourceIdType"] = "ewsId", ["targetIdType"] = "restId" };
             JsonObject translated = (await SendAsync(HttpMethod.Post, "me/translateExchangeIds", request, cancellationToken).ConfigureAwait(false))!;
             JsonArray values = translated["value"] as JsonArray ?? throw new InvalidOperationException("Calendar ID translation returned no result.");
-            if (values.Count != 1 || values[0] is not JsonObject translation || translation["error"] != null)
+            if (values.Count != 1 || values[0] is not JsonObject translation || translation["error"] != null ||
+                !string.Equals(translation["sourceId"]?.GetValue<string>(), externalId, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException("Unable to reconcile the saved calendar ID with Microsoft Graph.");
             }
@@ -375,16 +377,24 @@ public sealed class GraphCalendarEventRepository(Credential credential, HttpClie
                 return null;
             }
 
-            if (allowLegacyCalendarId && response.StatusCode == HttpStatusCode.BadRequest)
+            if (!response.IsSuccessStatusCode)
             {
-                JsonObject? error = await response.Content.ReadFromJsonAsync<JsonObject>(cancellationToken: cancellationToken).ConfigureAwait(false);
-                if (error?["error"]?["code"]?.GetValue<string>() is "ErrorInvalidIdMalformed" or "InvalidIdMalformed")
+                var (code, requestId) = await ReadErrorDetailsAsync(response, cancellationToken).ConfigureAwait(false);
+                if (allowLegacyCalendarId && response.StatusCode == HttpStatusCode.BadRequest &&
+                    code is "ErrorInvalidIdMalformed" or "InvalidIdMalformed")
                 {
                     return null;
                 }
+
+                var operation = DescribeOperation(method, uri);
+                var codeDescription = code is null ? string.Empty : $"; code: {code}";
+                var requestDescription = requestId is null ? string.Empty : $"; request-id: {requestId}";
+                throw new HttpRequestException(
+                    $"Microsoft Graph {operation} failed (HTTP {(int)response.StatusCode}{codeDescription}{requestDescription}).",
+                    null,
+                    response.StatusCode);
             }
 
-            response.EnsureSuccessStatusCode();
             if (response.StatusCode == HttpStatusCode.NoContent)
             {
                 return new JsonObject();
@@ -393,6 +403,78 @@ public sealed class GraphCalendarEventRepository(Credential credential, HttpClie
             return await response.Content.ReadFromJsonAsync<JsonObject>(cancellationToken: cancellationToken).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("Graph returned an empty response.");
         }
+    }
+
+    private static async Task<(string? Code, string? RequestId)> ReadErrorDetailsAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        string? code = null;
+        string? requestId = null;
+        try
+        {
+            using JsonDocument document = await JsonDocument.ParseAsync(
+                await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("error", out var error) &&
+                error.ValueKind == JsonValueKind.Object)
+            {
+                if (error.TryGetProperty("code", out var codeElement) && codeElement.ValueKind == JsonValueKind.String)
+                {
+                    var value = codeElement.GetString();
+                    if (value is { Length: > 0 and <= 100 } &&
+                        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.'))
+                    {
+                        code = value;
+                    }
+                }
+
+                if (error.TryGetProperty("innerError", out var innerError) &&
+                    innerError.ValueKind == JsonValueKind.Object &&
+                    innerError.TryGetProperty("request-id", out var requestIdElement) &&
+                    requestIdElement.ValueKind == JsonValueKind.String &&
+                    Guid.TryParse(requestIdElement.GetString(), out var parsedId))
+                {
+                    requestId = parsedId.ToString();
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Some intermediaries return non-JSON error responses.
+        }
+
+        if (requestId is null && response.Headers.TryGetValues("request-id", out var values) &&
+            Guid.TryParse(values.FirstOrDefault(), out var headerId))
+        {
+            requestId = headerId.ToString();
+        }
+
+        return (code, requestId);
+    }
+
+    private static string DescribeOperation(HttpMethod method, Uri uri)
+    {
+        var path = uri.AbsolutePath;
+        if (path.EndsWith("/translateExchangeIds", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ID translation";
+        }
+
+        if (path.Contains("/calendarView", StringComparison.OrdinalIgnoreCase))
+        {
+            return "calendar view retrieval";
+        }
+
+        if (path.Contains("/events", StringComparison.OrdinalIgnoreCase))
+        {
+            return method == HttpMethod.Post ? "event creation" :
+                method == HttpMethod.Patch ? "event update" :
+                method == HttpMethod.Delete ? "event deletion" : "event retrieval";
+        }
+
+        return path.Contains("/calendars", StringComparison.OrdinalIgnoreCase) ? "calendar retrieval" : "request";
     }
 
     private static string ExpandMetadata() => "$expand=" + Escape($"singleValueExtendedProperties($filter=id eq '{OriginalProperty}' or id eq '{BindingProperty}')");

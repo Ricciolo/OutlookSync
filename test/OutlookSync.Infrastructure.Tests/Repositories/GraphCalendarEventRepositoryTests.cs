@@ -155,9 +155,15 @@ public class GraphCalendarEventRepositoryTests
     public async Task GetAllAsync_TranslatesAndVerifiesLegacyCalendarId()
     {
         List<string> paths = [];
-        GraphCalendarEventRepository repository = CreateRepository((request, _) =>
+        GraphCalendarEventRepository repository = CreateRepository((request, body) =>
         {
             paths.Add(request.RequestUri!.AbsolutePath);
+            if (request.Method == HttpMethod.Post)
+            {
+                var payload = JsonNode.Parse(body!)!.AsObject();
+                Assert.Equal("ewsId", payload["sourceIdType"]!.GetValue<string>());
+                Assert.Equal("restId", payload["targetIdType"]!.GetValue<string>());
+            }
             return paths.Count switch
             {
                 1 => new HttpResponseMessage(HttpStatusCode.NotFound),
@@ -186,6 +192,22 @@ public class GraphCalendarEventRepositoryTests
         });
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => repository.GetAllAsync("legacy"));
+        Assert.Equal(2, requests);
+    }
+
+    [Fact]
+    public async Task GetAllAsync_TranslationForDifferentCalendar_FailsClosed()
+    {
+        int requests = 0;
+        GraphCalendarEventRepository repository = CreateRepository((_, _) =>
+        {
+            requests++;
+            return requests == 1
+                ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                : Json("""{"value":[{"sourceId":"other-calendar","targetId":"graph-calendar"}]}""");
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => repository.GetAllAsync("ews-calendar"));
         Assert.Equal(2, requests);
     }
 
@@ -234,6 +256,70 @@ public class GraphCalendarEventRepositoryTests
 
         await Assert.ThrowsAsync<HttpRequestException>(() => repository.GetAllAsync("calendar"));
         Assert.Equal(0, translations);
+    }
+
+    [Fact]
+    public async Task GetAllAsync_GraphError_ReportsOperationCodeAndRequestIdWithoutSensitiveData()
+    {
+        var requestId = Guid.NewGuid();
+        GraphCalendarEventRepository repository = CreateRepository((request, _) =>
+            request.RequestUri!.AbsolutePath.EndsWith("/calendarView", StringComparison.Ordinal)
+                ? new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent(
+                        new JsonObject
+                        {
+                            ["error"] = new JsonObject
+                            {
+                                ["code"] = "ErrorInvalidRequest",
+                                ["message"] = "secret calendar data",
+                                ["innerError"] = new JsonObject { ["request-id"] = requestId.ToString() }
+                            }
+                        }.ToJsonString(),
+                        Encoding.UTF8, "application/json")
+                }
+                : Json("""{"id":"private-calendar-id"}"""));
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => repository.GetAllAsync("private-calendar-id"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+        Assert.Contains("calendar view retrieval", exception.Message);
+        Assert.Contains("ErrorInvalidRequest", exception.Message);
+        Assert.Contains(requestId.ToString(), exception.Message);
+        Assert.DoesNotContain("secret calendar data", exception.Message);
+        Assert.DoesNotContain("private-calendar-id", exception.Message);
+    }
+
+    [Fact]
+    public async Task GetAvailableCalendarsAsync_InvalidErrorBody_StillReportsStatusAndOperation()
+    {
+        GraphCalendarEventRepository repository = CreateRepository((_, _) =>
+            new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("sensitive non-JSON response", Encoding.UTF8, "text/plain")
+            });
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => repository.GetAvailableCalendarsAsync());
+
+        Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+        Assert.Contains("calendar retrieval", exception.Message);
+        Assert.DoesNotContain("sensitive non-JSON response", exception.Message);
+    }
+
+    [Fact]
+    public async Task GetAllAsync_UnsafeErrorCode_DoesNotExposeResponse()
+    {
+        GraphCalendarEventRepository repository = CreateRepository((_, _) =>
+            new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("""{"error":{"code":"sensitive secret","message":"private"}}""", Encoding.UTF8, "application/json")
+            });
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => repository.GetAllAsync("calendar"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+        Assert.DoesNotContain("sensitive", exception.Message);
+        Assert.DoesNotContain("private", exception.Message);
     }
 
     [Fact]
