@@ -1,5 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using OutlookSync.Domain.Aggregates;
+using OutlookSync.Infrastructure.Persistence;
 
 namespace OutlookSync.Web.Components.Pages;
 
@@ -81,7 +82,8 @@ public partial class Credentials
 
         try
         {
-            var result = await CredentialsService.RefreshCredentialAsync(credential);
+            var workingCopy = CredentialSaveGuard.CreateWorkingCopy(credential, out var originalCache);
+            var result = await CredentialsService.RefreshCredentialAsync(workingCopy);
             if (!result.IsSuccess)
             {
                 _statusIsError = true;
@@ -89,15 +91,22 @@ public partial class Credentials
                 return;
             }
 
+            if (result.Credential?.StatusData is not { Length: > 0 } updatedCache)
+            {
+                throw new InvalidOperationException("Token refresh did not produce a token cache.");
+            }
+
+            using var guard = CredentialSaveGuard.ApplyUpdate(DbContext, credential, originalCache, updatedCache);
             await UnitOfWork.SaveChangesAsync();
+            guard.Commit();
             _statusIsError = false;
             _statusMessage = "Token refreshed successfully.";
             await LoadCredentialsAsync();
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             _statusIsError = true;
-            _statusMessage = $"Token refresh failed: {ex.Message}";
+            _statusMessage = "Token refresh or save failed.";
         }
         finally
         {

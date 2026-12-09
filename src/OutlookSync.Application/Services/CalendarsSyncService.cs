@@ -159,19 +159,67 @@ public partial class CalendarsSyncService(
 
             LogEventsAfterFiltering(logger, eventsToSync.Count, binding.Name);
 
+            // Reconcile legacy identifiers in the source mailbox before making any target changes.
+            var storedCopies = await targetRepository.GetCopiedEventsAsync(
+                binding.Id,
+                binding.TargetCalendarExternalId,
+                cancellationToken);
+            var legacyIds = storedCopies
+                .Where(e => e.OriginalEventIdIsLegacy)
+                .Select(e => e.OriginalEventId ?? throw new InvalidOperationException("A legacy copy has no source event identifier."))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            IReadOnlyDictionary<string, string> translatedIds = legacyIds.Length == 0
+                ? new Dictionary<string, string>()
+                : await sourceRepository.TranslateLegacyEventIdsAsync(legacyIds, cancellationToken);
+
+            var copiesBySource = new Dictionary<string, Domain.ValueObjects.CalendarEvent>(StringComparer.Ordinal);
+            foreach (var copy in storedCopies)
+            {
+                var originalId = copy.OriginalEventId;
+                var normalizedCopy = copy;
+                if (string.IsNullOrWhiteSpace(originalId))
+                {
+                    throw new InvalidOperationException("A copied event has no source event identifier.");
+                }
+
+                if (copy.OriginalEventIdIsLegacy)
+                {
+                    if (!translatedIds.TryGetValue(originalId, out var translatedId) || string.IsNullOrWhiteSpace(translatedId))
+                    {
+                        throw new InvalidOperationException("A copied event could not be reconciled with its source mailbox.");
+                    }
+
+                    normalizedCopy = copy with { OriginalEventId = translatedId, OriginalEventIdIsLegacy = false };
+                    originalId = translatedId;
+                }
+
+                if (!copiesBySource.TryAdd(originalId, normalizedCopy))
+                {
+                    throw new InvalidOperationException("Multiple copied events refer to the same source event; reconciliation is required.");
+                }
+            }
+
+            var sourceEventIds = originalEvents
+                .Select(e => e.ExternalId)
+                .ToHashSet(StringComparer.Ordinal);
+            var orphanedCopies = new List<Domain.ValueObjects.CalendarEvent>();
+            foreach (var (originalId, copy) in copiesBySource)
+            {
+                if (!sourceEventIds.Contains(originalId) &&
+                    !await sourceRepository.EventExistsAsync(originalId, binding.SourceCalendarExternalId, cancellationToken))
+                {
+                    orphanedCopies.Add(copy);
+                }
+            }
+
             var eventsSynced = 0;
 
             foreach (var sourceEvent in eventsToSync)
             {
                 try
                 {
-                    // Check if we've already copied this event
-                    var existingCopy = await targetRepository.FindCopiedEventAsync(
-                        sourceEvent.ExternalId,
-                        binding.Id,
-                        binding.TargetCalendarExternalId,
-                        cancellationToken);
-
+                    copiesBySource.TryGetValue(sourceEvent.ExternalId, out var existingCopy);
                     if (existingCopy != null)
                     {
                         // Event already exists - check if it needs updating
@@ -218,45 +266,33 @@ public partial class CalendarsSyncService(
                 catch (Exception ex)
                 {
                     LogErrorSyncingEvent(logger, ex, sourceEvent.ExternalId, binding.Name);
+                    throw;
                 }
             }
 
-            // Delete events that no longer exist in source or are no longer being synced
-            var sourceEventIds = originalEvents
-                .Select(e => e.ExternalId)
-                .ToHashSet();
+            LogCopiedEventsFound(logger, copiesBySource.Count, binding.Name);
 
-            var copiedEvents = await targetRepository.GetCopiedEventsAsync(
-                binding.Id,
-                binding.TargetCalendarExternalId,
-                cancellationToken);
-
-            LogCopiedEventsFound(logger, copiedEvents.Count, binding.Name);
-
-            foreach (var copiedEvent in copiedEvents)
+            foreach (var copiedEvent in orphanedCopies)
             {
                 try
                 {
-                    // If the original event no longer exists in source, delete the copy
-                    if (copiedEvent.OriginalEventId == null || !sourceEventIds.Contains(copiedEvent.OriginalEventId))
+                    LogDeletingOrphanedEvent(logger, copiedEvent.Subject, copiedEvent.OriginalEventId);
+
+                    var deleted = await targetRepository.DeleteAsync(
+                        copiedEvent.ExternalId,
+                        binding.TargetCalendarExternalId,
+                        cancellationToken);
+
+                    if (deleted)
                     {
-                        LogDeletingOrphanedEvent(logger, copiedEvent.Subject, copiedEvent.OriginalEventId);
-
-                        var deleted = await targetRepository.DeleteAsync(
-                            copiedEvent.ExternalId,
-                            binding.TargetCalendarExternalId,
-                            cancellationToken);
-
-                        if (deleted)
-                        {
-                            eventsSynced++;
-                            LogOrphanedEventDeleted(logger, copiedEvent.Subject);
-                        }
+                        eventsSynced++;
+                        LogOrphanedEventDeleted(logger, copiedEvent.Subject);
                     }
                 }
                 catch (Exception ex)
                 {
                     LogErrorDeletingEvent(logger, ex, copiedEvent.ExternalId, binding.Name);
+                    throw;
                 }
             }
 

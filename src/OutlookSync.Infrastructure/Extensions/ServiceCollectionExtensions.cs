@@ -15,7 +15,7 @@ namespace OutlookSync.Infrastructure.Extensions;
 public static class ServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers Infrastructure layer services including database context, repositories, and Exchange services.
+    /// Registers Infrastructure layer services including database context and repositories.
     /// </summary>
     /// <param name="services">The service collection to add services to.</param>
     /// <param name="configuration">The application configuration.</param>
@@ -38,6 +38,7 @@ public static class ServiceCollectionExtensions
         services.AddTransient<ICalendarBindingRepository, CalendarBindingRepository>();
         
         // Calendar Event Repository Factory
+        services.AddSingleton<HttpClient>();
         services.AddSingleton<ICalendarEventRepositoryFactory, CalendarEventRepositoryFactory>();
         
         // Domain Services

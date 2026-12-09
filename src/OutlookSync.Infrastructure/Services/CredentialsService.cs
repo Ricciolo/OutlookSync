@@ -1,315 +1,403 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Microsoft.Identity.Client;
+using Microsoft.Identity.Client.Extensibility;
 using OutlookSync.Domain.Aggregates;
 using OutlookSync.Domain.Services;
 using OutlookSync.Infrastructure.Authentication;
 
 namespace OutlookSync.Infrastructure.Services;
 
-/// <summary>
-/// Infrastructure service for managing credential initialization and authentication
-/// </summary>
-public partial class CredentialsService(ILogger<CredentialsService> logger) : ICredentialsService
+/// <summary>Manages interactive credential authentication.</summary>
+public partial class CredentialsService : ICredentialsService
 {
-    // Stores pending authentication sessions
+    private static readonly TimeSpan SessionLifetime = TimeSpan.FromMinutes(10);
+    [LoggerMessage(Microsoft.Extensions.Logging.LogLevel.Warning, "Interactive credential authentication failed.")]
+    private static partial void LogAuthenticationFailed(ILogger logger);
     private readonly ConcurrentDictionary<Guid, PendingAuthSession> _pendingSessions = new();
+    private readonly ILogger<CredentialsService> _logger;
+    private readonly Func<IPublicClientApplication> _createApplication;
 
-    /// <inheritdoc/>
-    public async Task<DeviceCodeInitiationResult> InitializeCredentialAsync(
-        string friendlyName,
-        CancellationToken cancellationToken = default)
+    /// <summary>Creates a credential service.</summary>
+    /// <param name="logger">The service logger.</param>
+    public CredentialsService(ILogger<CredentialsService> logger)
+        : this(logger, MsalHelper.CreatePublicClientApplication)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(friendlyName, nameof(friendlyName));
+    }
 
-        return await StartDeviceCodeFlowAsync(
-            new Credential { FriendlyName = friendlyName },
-            cancellationToken);
+    internal CredentialsService(ILogger<CredentialsService> logger, Func<IPublicClientApplication> createApplication)
+    {
+        _logger = logger;
+        _createApplication = createApplication;
     }
 
     /// <inheritdoc/>
-    public async Task<DeviceCodeInitiationResult> ReauthenticateCredentialAsync(
-        Credential credential,
-        CancellationToken cancellationToken = default)
+    public Task<DeviceCodeInitiationResult> InitializeCredentialAsync(string friendlyName, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(friendlyName);
+        return StartAsync(new Credential { FriendlyName = friendlyName }, cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task<DeviceCodeInitiationResult> ReauthenticateCredentialAsync(Credential credential, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(credential);
-
-        return await StartDeviceCodeFlowAsync(credential, cancellationToken);
+        return StartAsync(credential, cancellationToken);
     }
 
-    private async Task<DeviceCodeInitiationResult> StartDeviceCodeFlowAsync(
-        Credential credential,
-        CancellationToken cancellationToken)
+    private async Task<DeviceCodeInitiationResult> StartAsync(Credential credential, CancellationToken cancellationToken)
     {
-
-        // Cleanup expired sessions to prevent memory leaks
         CleanupExpiredSessions();
-
-        LogInitiatingDeviceCodeFlow(logger, credential.FriendlyName);
-
-        CancellationTokenSource? deviceCodeCts = null;
-
+        CancellationTokenSource? cts = null;
+        Task<AuthenticationResult>? authenticationTask = null;
         try
         {
-            // Create the public client application
-            var app = MsalHelper.CreatePublicClientApplication();
+            var originalCache = credential.StatusData?.ToArray();
+            var workingCache = originalCache?.ToArray();
+            IPublicClientApplication app = _createApplication();
+            MsalHelper.ConfigureTokenCache(app, () => workingCache, data => workingCache = data);
 
-            // Configure token cache BEFORE starting authentication
-            // This ensures events are registered when MSAL serializes the token
-            MsalHelper.ConfigureTokenCache(
-                app,
-                getStatusData: () => credential.StatusData,
-                updateStatusData: data => credential.UpdateStatusData(data));
+            IAccount[] accounts = [];
+            if (originalCache is { Length: > 0 })
+            {
+                var legacyApp = PublicClientApplicationBuilder.Create("d3590ed6-52b3-4102-aeff-aad2292ab01c")
+                    .WithAuthority(AadAuthorityAudience.AzureAdAndPersonalMicrosoftAccount)
+                    .WithRedirectUri("http://localhost")
+                    .Build();
+                MsalHelper.ConfigureTokenCache(legacyApp, () => originalCache, _ => { });
+                var currentAccounts = await app.GetAccountsAsync().ConfigureAwait(false);
+                var legacyAccounts = await legacyApp.GetAccountsAsync().ConfigureAwait(false);
+                accounts = [.. currentAccounts.Concat(legacyAccounts)
+                    .DistinctBy(account => account.HomeAccountId?.Identifier, StringComparer.OrdinalIgnoreCase)];
+            }
 
-            // Create a cancellation token source for the device code flow
-            deviceCodeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            
-            // Use TaskCompletionSource to wait for device code generation
-            var deviceCodeTcs = new TaskCompletionSource<DeviceCodeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (originalCache is { Length: > 0 } &&
+                (accounts.Length != 1 || string.IsNullOrWhiteSpace(accounts[0].HomeAccountId?.Identifier)))
+            {
+                return DeviceCodeInitiationResult.Failure("Cannot verify the existing account. The credential was not changed.");
+            }
 
-            // Start the device code flow (but don't await it yet)
-            var authTask = app.AcquireTokenWithDeviceCode(
-                MsalHelper.EwsScopes,
-                result =>
+            cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(SessionLifetime);
+            var webUi = new PasteWebUi();
+            DateTimeOffset expiresOn = DateTimeOffset.UtcNow.Add(SessionLifetime);
+            authenticationTask = app.AcquireTokenInteractive(MsalHelper.GraphScopes)
+                .WithCustomWebUi(webUi)
+                .ExecuteAsync(cts.Token);
+            Task first = await Task.WhenAny(webUi.Request.Task, authenticationTask).WaitAsync(cts.Token).ConfigureAwait(false);
+            if (first == authenticationTask)
+            {
+                await authenticationTask.ConfigureAwait(false);
+                return DeviceCodeInitiationResult.Failure("Authentication ended before an authorization URL was available.");
+            }
+
+            AuthorizationRequest request = await webUi.Request.Task.ConfigureAwait(false);
+            var session = new PendingAuthSession(credential, originalCache, () => workingCache, accounts.FirstOrDefault()?.HomeAccountId?.Identifier,
+                webUi, request, authenticationTask, cts, expiresOn);
+            var id = Guid.NewGuid();
+            if (!_pendingSessions.TryAdd(id, session))
+            {
+                throw new InvalidOperationException("Could not create an authentication session.");
+            }
+
+            cts = null;
+            session.Cancellation.Token.Register(() => CancelCredential(id));
+            if (!_pendingSessions.ContainsKey(id))
+            {
+                return DeviceCodeInitiationResult.Failure("Authentication was cancelled or expired.");
+            }
+
+            return DeviceCodeInitiationResult.Success(id, request.AuthorizationUri.AbsoluteUri, expiresOn);
+        }
+        catch (OperationCanceledException)
+        {
+            return DeviceCodeInitiationResult.Failure("Authentication was cancelled or expired.");
+        }
+        catch (Exception)
+        {
+            LogAuthenticationFailed(_logger);
+            return DeviceCodeInitiationResult.Failure("Could not start authentication. Please try again.");
+        }
+        finally
+        {
+            if (cts != null)
+            {
+                cts.Cancel();
+                if (authenticationTask == null)
                 {
-                    LogDeviceCodeGenerated(logger, result.UserCode, result.VerificationUrl.ToString());
-                    
-                    // Signal that device code is ready
-                    deviceCodeTcs.TrySetResult(result);
-                    
-                    return Task.CompletedTask;
-                })
-                .ExecuteAsync(deviceCodeCts.Token);
-
-            _ = PropagateDeviceCodeRequestFailureAsync(authTask, deviceCodeTcs);
-
-            // Wait for the device code to be generated
-            var deviceCodeResult = await deviceCodeTcs.Task.WaitAsync(cancellationToken);
-
-            // Create a session to track this pending authentication
-            var sessionId = Guid.NewGuid();
-            var session = new PendingAuthSession
-            {
-                SessionId = sessionId,
-                FriendlyName = credential.FriendlyName,
-                Credential = credential,
-                PublicClientApp = app,
-                AuthenticationTask = authTask,
-                CancellationTokenSource = deviceCodeCts,
-                CreatedAt = DateTimeOffset.UtcNow,
-                ExpiresOn = deviceCodeResult.ExpiresOn
-            };
-
-            _pendingSessions[sessionId] = session;
-
-            LogDeviceCodeFlowInitiated(logger, sessionId);
-
-            return DeviceCodeInitiationResult.Success(
-                sessionId,
-                deviceCodeResult.UserCode,
-                deviceCodeResult.VerificationUrl.ToString(),
-                deviceCodeResult.Message,
-                deviceCodeResult.ExpiresOn);
-        }
-        catch (MsalException ex)
-        {
-            deviceCodeCts?.Dispose();
-            LogMsalInitiationFailed(logger, ex, credential.FriendlyName);
-            return DeviceCodeInitiationResult.Failure($"Authentication initiation failed: {ex.Message}");
-        }
-        catch (OperationCanceledException)
-        {
-            deviceCodeCts?.Dispose();
-            LogInitiationCancelled(logger, credential.FriendlyName);
-            return DeviceCodeInitiationResult.Failure("Authentication initiation was cancelled");
-        }
-        catch (Exception ex)
-        {
-            deviceCodeCts?.Dispose();
-            LogUnexpectedInitiationError(logger, ex, credential.FriendlyName);
-            return DeviceCodeInitiationResult.Failure($"An unexpected error occurred: {ex.Message}");
-        }
-    }
-
-    private static async Task PropagateDeviceCodeRequestFailureAsync(
-        Task<AuthenticationResult> authenticationTask,
-        TaskCompletionSource<DeviceCodeResult> deviceCodeTcs)
-    {
-        try
-        {
-            await authenticationTask.ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            deviceCodeTcs.TrySetException(exception);
+                    cts.Dispose();
+                }
+                else
+                {
+                    var source = cts;
+                    _ = authenticationTask.ContinueWith(task =>
+                    {
+                        _ = task.Exception;
+                        source.Dispose();
+                    }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
+            }
         }
     }
 
     /// <inheritdoc/>
-    public async Task<CredentialCompletionResult> CompleteCredentialAsync(
-        Guid sessionId,
-        CancellationToken cancellationToken = default)
+    public async Task<CredentialCompletionResult> CompleteCredentialAsync(Guid sessionId, string response, CancellationToken cancellationToken = default)
     {
-        // Cleanup expired sessions to prevent memory leaks
         CleanupExpiredSessions();
-
-        LogAttemptingCompletion(logger, sessionId);
-
-        if (!_pendingSessions.TryGetValue(sessionId, out var session))
+        if (!_pendingSessions.TryGetValue(sessionId, out PendingAuthSession? session))
         {
-            LogSessionNotFound(logger, sessionId);
-            return CredentialCompletionResult.Failure("Session not found or expired");
+            return CredentialCompletionResult.Failure("Session not found or expired.");
+        }
+
+        if (!TryParseResponse(response, session.Request, out Uri? redirect))
+        {
+            return CredentialCompletionResult.Pending("Invalid redirect URI, state, or authorization code. Please check the response and try again.");
+        }
+
+        if (Interlocked.CompareExchange(ref session.Completing, 1, 0) != 0)
+        {
+            return CredentialCompletionResult.Pending("Authentication is already being completed.");
         }
 
         try
         {
-            // Check if the session has expired
-            if (DateTimeOffset.UtcNow > session.ExpiresOn)
+            cancellationToken.ThrowIfCancellationRequested();
+            session.WebUi.Response.TrySetResult(redirect!);
+            AuthenticationResult result = await session.AuthenticationTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            lock (session.Sync)
             {
-                LogSessionExpired(logger, sessionId);
-                _pendingSessions.TryRemove(sessionId, out _);
-                session.CancellationTokenSource.Cancel();
-                session.CancellationTokenSource.Dispose();
-                return CredentialCompletionResult.Failure("Device code has expired. Please start a new authentication");
+                if (session.Cancelled || session.Cancellation.IsCancellationRequested || DateTimeOffset.UtcNow >= session.ExpiresOn || cancellationToken.IsCancellationRequested)
+                {
+                    return CredentialCompletionResult.Failure("Authentication was cancelled or expired.");
+                }
+
+                if (session.OriginalAccountId != null && !string.Equals(session.OriginalAccountId, result.Account?.HomeAccountId?.Identifier, StringComparison.OrdinalIgnoreCase))
+                {
+                    return CredentialCompletionResult.Failure("The signed-in account does not match the existing credential.");
+                }
+
+                var cache = session.GetWorkingCache();
+                lock (session.Credential)
+                {
+                    if (!CacheEquals(session.OriginalCache, session.Credential.StatusData))
+                    {
+                        return CredentialCompletionResult.Failure("The credential changed during authentication. Please try again.");
+                    }
+
+                    if (cache is not { Length: > 0 })
+                    {
+                        return CredentialCompletionResult.Failure("Authentication did not produce a token cache.");
+                    }
+
+                    session.Credential.UpdateStatusData(cache);
+                }
+
+                return CredentialCompletionResult.Success(session.Credential);
             }
-
-            // Check if authentication is complete
-            if (!session.AuthenticationTask.IsCompleted)
-            {
-                LogAuthenticationPending(logger, sessionId);
-                return CredentialCompletionResult.Pending();
-            }
-
-            // Get the authentication result
-            var authResult = await session.AuthenticationTask;
-
-            LogDeviceCodeFlowCompleted(logger, authResult.Account.Username);
-
-            // Token cache was already configured in InitializeCredentialAsync
-            // The credential's StatusData and TokenStatus should already be updated
-            
-            // Remove the session from pending sessions
-            _pendingSessions.TryRemove(sessionId, out _);
-            session.CancellationTokenSource.Dispose();
-
-            return CredentialCompletionResult.Success(session.Credential);
-        }
-        catch (MsalException ex)
-        {
-            LogMsalCompletionFailed(logger, ex, sessionId);
-            _pendingSessions.TryRemove(sessionId, out _);
-            session.CancellationTokenSource.Cancel();
-            session.CancellationTokenSource.Dispose();
-            return CredentialCompletionResult.Failure($"Authentication failed: {ex.Message}");
         }
         catch (OperationCanceledException)
         {
-            LogCompletionCancelled(logger, sessionId);
-            _pendingSessions.TryRemove(sessionId, out _);
-            session.CancellationTokenSource.Dispose();
-            return CredentialCompletionResult.Failure("Authentication was cancelled");
+            return CredentialCompletionResult.Failure("Authentication was cancelled or expired.");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            LogUnexpectedCompletionError(logger, ex, sessionId);
-            _pendingSessions.TryRemove(sessionId, out _);
-            session.CancellationTokenSource.Cancel();
-            session.CancellationTokenSource.Dispose();
-            return CredentialCompletionResult.Failure($"An unexpected error occurred: {ex.Message}");
+            LogAuthenticationFailed(_logger);
+            return CredentialCompletionResult.Failure("Authentication failed. Please start again.");
+        }
+        finally
+        {
+            CancelCredential(sessionId);
         }
     }
 
     /// <inheritdoc/>
-    public async Task<CredentialCompletionResult> RefreshCredentialAsync(
-        Credential credential,
-        CancellationToken cancellationToken = default)
+    public void CancelCredential(Guid sessionId)
+    {
+        if (_pendingSessions.TryRemove(sessionId, out PendingAuthSession? session))
+        {
+            lock (session.Sync)
+            {
+                session.Cancelled = true;
+                session.Cancellation.Cancel();
+            }
+
+            _ = session.AuthenticationTask.ContinueWith(task =>
+            {
+                _ = task.Exception;
+                session.Cancellation.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<CredentialCompletionResult> RefreshCredentialAsync(Credential credential, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(credential);
-
-        if (credential.StatusData is not { Length: > 0 })
+        var original = credential.StatusData?.ToArray();
+        if (original is not { Length: > 0 })
         {
-            return CredentialCompletionResult.Failure(
-                "No token cache is available. Please use 'Sign in again' to renew this credential.");
+            return CredentialCompletionResult.Failure("No token cache is available. Please sign in again.");
         }
 
         try
         {
-            var app = MsalHelper.CreatePublicClientApplication();
-            MsalHelper.ConfigureTokenCache(
-                app,
-                getStatusData: () => credential.StatusData,
-                updateStatusData: data => credential.UpdateStatusData(data));
-
-            var account = (await app.GetAccountsAsync().ConfigureAwait(false)).FirstOrDefault();
-            if (account is null)
+            var working = original.ToArray();
+            IPublicClientApplication app = _createApplication();
+            MsalHelper.ConfigureTokenCache(app, () => working, data => working = data);
+            IAccount[] accounts = [.. (await app.GetAccountsAsync().ConfigureAwait(false))];
+            if (accounts.Length != 1)
             {
-                return CredentialCompletionResult.Failure(
-                    "The refresh token is no longer available. Please use 'Sign in again' to renew this credential.");
+                return CredentialCompletionResult.Failure("The account could not be identified. Please sign in again.");
             }
 
-            await app.AcquireTokenSilent(MsalHelper.EwsScopes, account)
-                .ExecuteAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await app.AcquireTokenSilent(MsalHelper.GraphScopes, accounts[0]).ExecuteAsync(cancellationToken).ConfigureAwait(false);
+            lock (credential)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!CacheEquals(original, credential.StatusData))
+                {
+                    return CredentialCompletionResult.Failure("The credential changed during refresh. Please try again.");
+                }
+
+                if (working is { Length: > 0 })
+                {
+                    credential.UpdateStatusData(working);
+                }
+            }
 
             return CredentialCompletionResult.Success(credential);
-        }
-        catch (MsalUiRequiredException)
-        {
-            return CredentialCompletionResult.Failure(
-                "Microsoft requires you to sign in again. Please use 'Sign in again' to renew this credential.");
-        }
-        catch (MsalException ex)
-        {
-            LogMsalRefreshFailed(logger, ex, credential.FriendlyName);
-            return CredentialCompletionResult.Failure($"Token refresh failed: {ex.Message}");
         }
         catch (OperationCanceledException)
         {
             return CredentialCompletionResult.Failure("Token refresh was cancelled.");
         }
+        catch (Exception)
+        {
+            LogAuthenticationFailed(_logger);
+            return CredentialCompletionResult.Failure("Token refresh failed. Please sign in again.");
+        }
     }
 
-    /// <summary>
-    /// Cleans up expired authentication sessions to prevent memory leaks
-    /// </summary>
+    private static bool CacheEquals(byte[]? left, byte[]? right) =>
+        left == null ? right == null : right != null && left.AsSpan().SequenceEqual(right);
+
     private void CleanupExpiredSessions()
     {
-        var now = DateTimeOffset.UtcNow;
-        var expiredSessions = _pendingSessions
-            .Where(kvp => now > kvp.Value.ExpiresOn)
-            .Select(kvp => kvp.Key)
-            .ToList();
-
-        foreach (var sessionId in expiredSessions)
+        foreach (var item in _pendingSessions)
         {
-            if (_pendingSessions.TryRemove(sessionId, out var session))
+            if (DateTimeOffset.UtcNow >= item.Value.ExpiresOn || item.Value.Cancellation.IsCancellationRequested)
             {
-                // Cancel the authentication task
-                session.CancellationTokenSource.Cancel();
-                session.CancellationTokenSource.Dispose();
-                
-                LogSessionCleanedUp(logger, sessionId, session.ExpiresOn);
+                CancelCredential(item.Key);
+            }
+        }
+    }
+
+    private static bool TryParseResponse(string? response, AuthorizationRequest request, out Uri? result)
+    {
+        result = null;
+        response = response?.Trim();
+        if (string.IsNullOrEmpty(response) || response.Length > 16384)
+        {
+            return false;
+        }
+
+        if (!response.Contains("://", StringComparison.Ordinal))
+        {
+            if (response.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || "?&#=:/\\%".Contains(c)))
+            {
+                return false;
+            }
+
+            result = new Uri(request.RedirectUri.AbsoluteUri + "?code=" + Uri.EscapeDataString(response) + "&state=" + Uri.EscapeDataString(request.State));
+            return true;
+        }
+
+        if (!Uri.TryCreate(response, UriKind.Absolute, out Uri? uri) ||
+            !string.Equals(uri.Scheme, request.RedirectUri.Scheme, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(uri.Host, request.RedirectUri.Host, StringComparison.OrdinalIgnoreCase) ||
+            uri.Port != request.RedirectUri.Port || uri.AbsolutePath != request.RedirectUri.AbsolutePath ||
+            uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 || !TryReadParameters(uri.Query, out var parameters) ||
+            !parameters.TryGetValue("state", out var state) || state != request.State ||
+            (parameters.TryGetValue("code", out var code) == parameters.ContainsKey("error")) ||
+            (parameters.ContainsKey("code") && string.IsNullOrWhiteSpace(code)) ||
+            (parameters.TryGetValue("error", out var error) && string.IsNullOrWhiteSpace(error)))
+        {
+            return false;
+        }
+
+        result = uri;
+        return true;
+    }
+
+    private static bool TryReadParameters(string query, out Dictionary<string, string> parameters)
+    {
+        parameters = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var equals = part.IndexOf('=');
+            if (equals <= 0 || HasInvalidEscape(part))
+            {
+                return false;
+            }
+
+            var key = Uri.UnescapeDataString(part[..equals].Replace('+', ' '));
+            var value = Uri.UnescapeDataString(part[(equals + 1)..].Replace('+', ' '));
+            if (!parameters.TryAdd(key, value))
+            {
+                return false;
             }
         }
 
-        if (expiredSessions.Count > 0)
+        return true;
+    }
+
+    private static bool HasInvalidEscape(string value)
+    {
+        for (var i = 0; i < value.Length; i++)
         {
-            LogSessionsCleanedUp(logger, expiredSessions.Count);
+            if (value[i] == '%' && (i + 2 >= value.Length || !Uri.IsHexDigit(value[i + 1]) || !Uri.IsHexDigit(value[i + 2])))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private sealed record AuthorizationRequest(Uri AuthorizationUri, Uri RedirectUri, string State);
+
+    private sealed class PasteWebUi : ICustomWebUi
+    {
+        public TaskCompletionSource<AuthorizationRequest> Request { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<Uri> Response { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<Uri> AcquireAuthorizationCodeAsync(Uri authorizationUri, Uri redirectUri, CancellationToken cancellationToken)
+        {
+            if (!TryReadParameters(authorizationUri.Query, out var parameters) || !parameters.TryGetValue("state", out var state) || string.IsNullOrEmpty(state))
+            {
+                throw new InvalidOperationException("Authorization request did not contain a valid state.");
+            }
+
+            Request.TrySetResult(new AuthorizationRequest(authorizationUri, redirectUri, state));
+            return await Response.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
-    /// <summary>
-    /// Represents a pending authentication session
-    /// </summary>
-    private sealed class PendingAuthSession
+    private sealed class PendingAuthSession(Credential credential, byte[]? originalCache, Func<byte[]?> getWorkingCache,
+        string? originalAccountId, PasteWebUi webUi, AuthorizationRequest request, Task<AuthenticationResult> authenticationTask,
+        CancellationTokenSource cancellation, DateTimeOffset expiresOn)
     {
-        public required Guid SessionId { get; init; }
-        public required string FriendlyName { get; init; }
-        public required Credential Credential { get; init; }
-        public required IPublicClientApplication PublicClientApp { get; init; }
-        public required Task<AuthenticationResult> AuthenticationTask { get; init; }
-        public required CancellationTokenSource CancellationTokenSource { get; init; }
-        public required DateTimeOffset CreatedAt { get; init; }
-        public required DateTimeOffset ExpiresOn { get; init; }
+        public Credential Credential { get; } = credential;
+        public byte[]? OriginalCache { get; } = originalCache;
+        public Func<byte[]?> GetWorkingCache { get; } = getWorkingCache;
+        public string? OriginalAccountId { get; } = originalAccountId;
+        public PasteWebUi WebUi { get; } = webUi;
+        public AuthorizationRequest Request { get; } = request;
+        public Task<AuthenticationResult> AuthenticationTask { get; } = authenticationTask;
+        public CancellationTokenSource Cancellation { get; } = cancellation;
+        public DateTimeOffset ExpiresOn { get; } = expiresOn;
+        public object Sync { get; } = new();
+        public bool Cancelled { get; set; }
+        public int Completing;
     }
 }

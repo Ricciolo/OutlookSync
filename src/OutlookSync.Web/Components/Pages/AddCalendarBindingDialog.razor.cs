@@ -124,6 +124,7 @@ public partial class AddCalendarBindingDialog
 
             var repository = CalendarEventRepositoryFactory.Create(credential);
             await repository.InitAsync();
+            await UnitOfWork.SaveChangesAsync();
             
             var calendars = await repository.GetAvailableCalendarsAsync();
             _sourceCalendars = calendars.OrderBy(c => c.Name).ToList();
@@ -166,6 +167,7 @@ public partial class AddCalendarBindingDialog
 
             var repository = CalendarEventRepositoryFactory.Create(credential);
             await repository.InitAsync();
+            await UnitOfWork.SaveChangesAsync();
             
             var calendars = await repository.GetAvailableCalendarsAsync();
             _targetCalendars = calendars.OrderBy(c => c.Name).ToList();

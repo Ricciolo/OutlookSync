@@ -273,6 +273,126 @@ public class CalendarsSyncServiceTests
     }
 
     [Fact]
+    public async Task SyncCalendarBindingAsync_WhenLegacyTranslationFails_DoesNotMutateTarget()
+    {
+        var binding = CreateTestBinding("Calendar", true);
+        var first = CreateTestEvent("First");
+        var sourceCredential = CreateTestCredential();
+        var targetCredential = CreateTestCredential();
+        var target = new Mock<ICalendarEventRepository>();
+        target.Setup(r => r.InitAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        target.Setup(r => r.GetCopiedEventsAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([first with { OriginalEventId = "legacy", OriginalEventIdIsLegacy = true }]);
+        SetupBindingMocks(binding, sourceCredential, targetCredential, [first], target);
+        Mock.Get(_mockCalendarEventRepositoryFactory.Object.Create(sourceCredential))
+            .Setup(r => r.TranslateLegacyEventIdsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Unable to reconcile event"));
+
+        var result = await _service.SyncCalendarBindingAsync(binding.Id);
+
+        Assert.False(result.IsSuccess);
+        Assert.Contains("Unable to reconcile", result.ErrorMessage);
+        target.Verify(r => r.AddAsync(It.IsAny<CalendarEvent>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        target.Verify(r => r.UpdateAsync(It.IsAny<CalendarEvent>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        target.Verify(r => r.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task SyncCalendarBindingAsync_LegacyCopyMatchesTranslatedSourceWithoutDuplicate()
+    {
+        var binding = CreateTestBinding("Calendar", true);
+        var sourceEvent = CreateTestEvent("Meeting");
+        var sourceCredential = CreateTestCredential();
+        var target = new Mock<ICalendarEventRepository>();
+        target.Setup(r => r.InitAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        target.Setup(r => r.GetCopiedEventsAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([sourceEvent with { ExternalId = "copy", OriginalEventId = "legacy", OriginalEventIdIsLegacy = true }]);
+        SetupBindingMocks(binding, sourceCredential, CreateTestCredential(), [sourceEvent], target);
+        Mock.Get(_mockCalendarEventRepositoryFactory.Object.Create(sourceCredential))
+            .Setup(r => r.TranslateLegacyEventIdsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, string> { ["legacy"] = sourceEvent.ExternalId });
+
+        var result = await _service.SyncCalendarBindingAsync(binding.Id);
+
+        Assert.True(result.IsSuccess);
+        target.Verify(r => r.AddAsync(It.IsAny<CalendarEvent>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        target.Verify(r => r.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task SyncCalendarBindingAsync_WhenTranslatedIdsCollide_DoesNotMutateTarget()
+    {
+        var binding = CreateTestBinding("Calendar", true);
+        var sourceEvent = CreateTestEvent("Meeting");
+        var sourceCredential = CreateTestCredential();
+        var target = new Mock<ICalendarEventRepository>();
+        target.Setup(r => r.InitAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        target.Setup(r => r.GetCopiedEventsAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                sourceEvent with { ExternalId = "first", OriginalEventId = "legacy", OriginalEventIdIsLegacy = true },
+                sourceEvent with { ExternalId = "second", OriginalEventId = sourceEvent.ExternalId }
+            ]);
+        SetupBindingMocks(binding, sourceCredential, CreateTestCredential(), [sourceEvent], target);
+        Mock.Get(_mockCalendarEventRepositoryFactory.Object.Create(sourceCredential))
+            .Setup(r => r.TranslateLegacyEventIdsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, string> { ["legacy"] = sourceEvent.ExternalId });
+
+        var result = await _service.SyncCalendarBindingAsync(binding.Id);
+
+        Assert.False(result.IsSuccess);
+        target.Verify(r => r.AddAsync(It.IsAny<CalendarEvent>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        target.Verify(r => r.UpdateAsync(It.IsAny<CalendarEvent>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        target.Verify(r => r.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task SyncCalendarBindingAsync_DeletesCopyOnlyWhenSourceNoLongerExists(bool sourceExists, bool shouldDelete)
+    {
+        var binding = CreateTestBinding("Calendar", true);
+        var sourceCredential = CreateTestCredential();
+        var copy = CreateTestEvent("Copy") with { OriginalEventId = "source" };
+        var target = new Mock<ICalendarEventRepository>();
+        target.Setup(r => r.InitAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        target.Setup(r => r.GetCopiedEventsAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([copy]);
+        target.Setup(r => r.DeleteAsync(copy.ExternalId, binding.TargetCalendarExternalId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        SetupBindingMocks(binding, sourceCredential, CreateTestCredential(), [], target);
+        Mock.Get(_mockCalendarEventRepositoryFactory.Object.Create(sourceCredential))
+            .Setup(r => r.EventExistsAsync("source", binding.SourceCalendarExternalId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(sourceExists);
+
+        var result = await _service.SyncCalendarBindingAsync(binding.Id);
+
+        Assert.True(result.IsSuccess);
+        target.Verify(r => r.DeleteAsync(copy.ExternalId, binding.TargetCalendarExternalId, It.IsAny<CancellationToken>()),
+            shouldDelete ? Times.Once() : Times.Never());
+    }
+
+    [Fact]
+    public async Task SyncCalendarBindingAsync_WhenSourceLookupFails_DoesNotMutateTarget()
+    {
+        var binding = CreateTestBinding("Calendar", true);
+        var sourceCredential = CreateTestCredential();
+        var target = new Mock<ICalendarEventRepository>();
+        target.Setup(r => r.InitAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        target.Setup(r => r.GetCopiedEventsAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([CreateTestEvent("Copy") with { OriginalEventId = "outside-window" }]);
+        SetupBindingMocks(binding, sourceCredential, CreateTestCredential(), [CreateTestEvent("New")], target);
+        Mock.Get(_mockCalendarEventRepositoryFactory.Object.Create(sourceCredential))
+            .Setup(r => r.EventExistsAsync("outside-window", binding.SourceCalendarExternalId, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Cannot verify source event"));
+
+        var result = await _service.SyncCalendarBindingAsync(binding.Id);
+
+        Assert.False(result.IsSuccess);
+        target.Verify(r => r.AddAsync(It.IsAny<CalendarEvent>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        target.Verify(r => r.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task SyncAllCalendarsAsync_ShouldCallUnitOfWorkSaveChanges()
     {
         // Arrange

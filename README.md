@@ -38,6 +38,24 @@ docker run -d \
 
 Open http://localhost:8080 in your browser and log in with the credentials above.
 
+### Microsoft account authentication
+
+Configure each credential in the Credentials page. Open the Microsoft sign-in link,
+then copy the complete `http://localhost` redirect URL from the browser's address
+bar (or its `code` parameter) into OutlookSync. The browser may show a connection
+error at localhost; the application does not need to listen there.
+
+Existing credentials must be signed in again when moving from EWS to Microsoft
+Graph; calendar bindings and their settings are retained. The application uses
+delegated permissions and requests offline access so it can refresh tokens after
+a restart. Microsoft may require another sign-in if access is revoked or tenant
+policy requires it. Consent and availability of the Microsoft Graph PowerShell
+client depend on the tenant's policies.
+
+The database contains unencrypted authentication token cache data. Restrict access to the
+database and its backups, and keep the database volume when restarting or
+recreating the container.
+
 ### Docker Compose
 
 ```yaml

@@ -79,6 +79,7 @@ public partial class EditCalendarBindingDialog
             {
                 var sourceRepo = CalendarEventRepositoryFactory.Create(sourceCredential);
                 await sourceRepo.InitAsync();
+                await UnitOfWork.SaveChangesAsync();
                 var sourceCalendar = await sourceRepo.GetAvailableCalendarByIdAsync(_binding.SourceCalendarExternalId);
                 _sourceCalendarName = sourceCalendar?.Name ?? "Unknown Calendar";
             }
@@ -92,6 +93,7 @@ public partial class EditCalendarBindingDialog
             {
                 var targetRepo = CalendarEventRepositoryFactory.Create(targetCredential);
                 await targetRepo.InitAsync();
+                await UnitOfWork.SaveChangesAsync();
                 var targetCalendar = await targetRepo.GetAvailableCalendarByIdAsync(_binding.TargetCalendarExternalId);
                 _targetCalendarName = targetCalendar?.Name ?? "Unknown Calendar";
             }

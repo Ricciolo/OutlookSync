@@ -1,246 +1,223 @@
 using Microsoft.AspNetCore.Components;
-using Microsoft.JSInterop;
 using OutlookSync.Domain.Aggregates;
 using OutlookSync.Domain.Repositories;
 using OutlookSync.Domain.Services;
+using OutlookSync.Infrastructure.Persistence;
 
 namespace OutlookSync.Web.Components.Modals;
 
-/// <summary>
-/// Modal component for device flow authentication setup
-/// </summary>
-public partial class DeviceFlowSetupModal : ComponentBase, IAsyncDisposable
+/// <summary>Modal component for interactive credential setup.</summary>
+public partial class DeviceFlowSetupModal : ComponentBase, IDisposable
 {
-    private DeviceFlowStep _currentStep = DeviceFlowStep.FriendlyName;
+    private Step _currentStep = Step.FriendlyName;
     private string _friendlyName = string.Empty;
     private string _errorMessage = string.Empty;
-    private DeviceCodeInitiationResult? _deviceCodeResult;
-    private Guid _currentSessionId;
-    private System.Threading.Timer? _pollingTimer;
-    private string _copyButtonText = "Copy Code";
+    private string _response = string.Empty;
+    private DeviceCodeInitiationResult? _authResult;
+    private Guid _sessionId;
     private bool _isProcessing;
-    private IJSObjectReference? _clipboardModule;
+    private CancellationTokenSource? _operation;
+    private byte[]? _originalCache;
 
-    [Inject]
-    private ICredentialsService CredentialsService { get; set; } = default!;
+    [Inject] private ICredentialsService CredentialsService { get; set; } = default!;
+    [Inject] private ICredentialRepository CredentialRepository { get; set; } = default!;
+    [Inject] private IUnitOfWork UnitOfWork { get; set; } = default!;
 
-    [Inject]
-    private ICredentialRepository CredentialRepository { get; set; } = default!;
+    private enum Step { FriendlyName, WaitingForAuth, Success }
 
-    [Inject]
-    private IUnitOfWork UnitOfWork { get; set; } = default!;
-
-    [Inject]
-    private IJSRuntime JSRuntime { get; set; } = default!;
-
-    private enum DeviceFlowStep
-    {
-        FriendlyName,
-        WaitingForAuth,
-        Success
-    }
-
-    /// <summary>
-    /// Gets or sets whether the modal is visible
-    /// </summary>
-    [Parameter]
-    public bool IsVisible { get; set; }
-
-    /// <summary>
-    /// Gets or sets the existing credential to update during reauthentication.
-    /// </summary>
-    [Parameter]
-    public Credential? ExistingCredential { get; set; }
-
-    /// <summary>
-    /// Gets or sets the callback invoked when the modal is cancelled
-    /// </summary>
-    [Parameter]
-    public EventCallback OnCancel { get; set; }
-
-    /// <summary>
-    /// Gets or sets the callback invoked when the device flow is successfully completed
-    /// </summary>
-    [Parameter]
-    public EventCallback OnComplete { get; set; }
-
-    /// <inheritdoc/>
-    protected override async Task OnAfterRenderAsync(bool firstRender)
-    {
-        if (firstRender)
-        {
-            _clipboardModule = await JSRuntime.InvokeAsync<IJSObjectReference>("import", "./js/clipboard.js");
-        }
-    }
+    /// <summary>Gets or sets whether the modal is visible.</summary>
+    [Parameter] public bool IsVisible { get; set; }
+    /// <summary>Gets or sets the credential being renewed.</summary>
+    [Parameter] public Credential? ExistingCredential { get; set; }
+    /// <summary>Gets or sets the cancellation callback.</summary>
+    [Parameter] public EventCallback OnCancel { get; set; }
+    /// <summary>Gets or sets the completion callback.</summary>
+    [Parameter] public EventCallback OnComplete { get; set; }
 
     /// <inheritdoc/>
     protected override void OnParametersSet()
     {
-        // Reset state when modal becomes visible
-        if (IsVisible && _currentStep == DeviceFlowStep.Success)
-        {
-            ResetState();
-        }
-
-        if (IsVisible && _currentStep == DeviceFlowStep.FriendlyName && ExistingCredential != null)
+        if (IsVisible && _currentStep == Step.FriendlyName && ExistingCredential != null)
         {
             _friendlyName = ExistingCredential.FriendlyName;
         }
     }
 
-    private void ResetState()
+    private async Task StartAsync()
     {
-        _friendlyName = string.Empty;
-        _errorMessage = string.Empty;
-        _currentStep = DeviceFlowStep.FriendlyName;
-        _deviceCodeResult = null;
-        _isProcessing = false;
-        _copyButtonText = "Copy Code";
-        StopPolling();
-    }
-
-    /// <summary>
-    /// Starts the device code flow for authentication
-    /// </summary>
-    private async Task StartDeviceFlowAsync()
-    {
-        if (string.IsNullOrWhiteSpace(_friendlyName))
+        if (_isProcessing || string.IsNullOrWhiteSpace(_friendlyName))
         {
-            _errorMessage = "Please enter a friendly name for this credential.";
             return;
         }
 
         _isProcessing = true;
         _errorMessage = string.Empty;
-
+        _operation?.Dispose();
+        _operation = new CancellationTokenSource();
+        var operation = _operation;
+        CancellationToken token = operation.Token;
         try
         {
-            var result = ExistingCredential == null
-                ? await CredentialsService.InitializeCredentialAsync(_friendlyName)
-                : await CredentialsService.ReauthenticateCredentialAsync(ExistingCredential);
-
-            if (!result.IsSuccess)
+            var existingCredential = ExistingCredential;
+            Credential? workingCopy = existingCredential is null
+                ? null
+                : CredentialSaveGuard.CreateWorkingCopy(existingCredential, out _originalCache);
+            DeviceCodeInitiationResult result = workingCopy is null
+                ? await CredentialsService.InitializeCredentialAsync(_friendlyName, token)
+                : await CredentialsService.ReauthenticateCredentialAsync(workingCopy, token);
+            if (token.IsCancellationRequested)
             {
-                _errorMessage = result.ErrorMessage ?? "Failed to initialize authentication.";
+                if (result.IsSuccess)
+                {
+                    CredentialsService.CancelCredential(result.SessionId);
+                }
+
                 return;
             }
 
-            _deviceCodeResult = result;
-            _currentSessionId = result.SessionId;
-            _currentStep = DeviceFlowStep.WaitingForAuth;
+            if (!result.IsSuccess)
+            {
+                _errorMessage = result.ErrorMessage ?? "Failed to start authentication.";
+                return;
+            }
 
-            StateHasChanged();
-
-            StartPolling();
+            _authResult = result;
+            _sessionId = result.SessionId;
+            _currentStep = Step.WaitingForAuth;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            _errorMessage = $"Error: {ex.Message}";
+            if (!token.IsCancellationRequested)
+            {
+                _errorMessage = "Failed to start authentication.";
+            }
         }
         finally
         {
-            _isProcessing = false;
+            if (ReferenceEquals(_operation, operation))
+            {
+                _isProcessing = false;
+            }
         }
     }
 
-    private void StartPolling()
+    private async Task CompleteAsync()
     {
-        _pollingTimer = new System.Threading.Timer(
-            async _ => await PollForCompletionAsync(),
-            null,
-            TimeSpan.FromSeconds(3),
-            TimeSpan.FromSeconds(3));
-    }
+        if (_isProcessing || _operation == null || string.IsNullOrWhiteSpace(_response))
+        {
+            return;
+        }
 
-    private async Task PollForCompletionAsync()
-    {
+        _isProcessing = true;
+        _errorMessage = string.Empty;
+        var operation = _operation;
+        CancellationToken token = operation.Token;
+        var existingCredential = ExistingCredential;
+        var originalCache = _originalCache;
         try
         {
-            var result = await CredentialsService.CompleteCredentialAsync(_currentSessionId);
-
-            if (result.IsSuccess && result.Credential != null)
+            CredentialCompletionResult result = await CredentialsService.CompleteCredentialAsync(_sessionId, _response, token);
+            if (token.IsCancellationRequested)
             {
-                StopPolling();
-                
-                if (ExistingCredential == null)
+                return;
+            }
+
+            _response = string.Empty;
+            if (!result.IsSuccess || result.Credential == null)
+            {
+                _errorMessage = result.ErrorMessage ?? "Authentication failed.";
+                if (!result.IsPending)
                 {
-                    await CredentialRepository.AddAsync(result.Credential);
+                    _sessionId = Guid.Empty;
+                    _authResult = null;
+                    _currentStep = Step.FriendlyName;
                 }
 
-                await UnitOfWork.SaveChangesAsync();
-
-                await InvokeAsync(() =>
-                {
-                    _currentStep = DeviceFlowStep.Success;
-                    StateHasChanged();
-                });
+                return;
             }
-            else if (!result.IsPending)
+
+            _sessionId = Guid.Empty;
+            if (existingCredential is not null && result.Credential.StatusData is not { Length: > 0 })
             {
-                StopPolling();
-                
-                await InvokeAsync(() =>
-                {
-                    _errorMessage = result.ErrorMessage ?? "Authentication failed.";
-                    _currentStep = DeviceFlowStep.FriendlyName;
-                    StateHasChanged();
-                });
+                throw new InvalidOperationException("Authentication did not produce a token cache.");
+            }
+
+            using var guard = existingCredential is null
+                ? new CredentialSaveGuard(DbContext, null)
+                : CredentialSaveGuard.ApplyUpdate(DbContext, existingCredential, originalCache, result.Credential.StatusData!);
+            if (existingCredential == null)
+            {
+                guard.TrackNew(result.Credential);
+                await CredentialRepository.AddAsync(result.Credential, token);
+            }
+
+            await UnitOfWork.SaveChangesAsync(token);
+            guard.Commit();
+            if (!token.IsCancellationRequested)
+            {
+                _currentStep = Step.Success;
             }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            StopPolling();
-            
-            await InvokeAsync(() =>
+            if (!token.IsCancellationRequested)
             {
-                _errorMessage = $"Error during authentication: {ex.Message}";
-                _currentStep = DeviceFlowStep.FriendlyName;
-                StateHasChanged();
-            });
+                _errorMessage = "Could not complete or save the credential.";
+                if (_sessionId != Guid.Empty)
+                {
+                    CredentialsService.CancelCredential(_sessionId);
+                }
+
+                _authResult = null;
+                _originalCache = null;
+                _sessionId = Guid.Empty;
+                _currentStep = Step.FriendlyName;
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_operation, operation))
+            {
+                _isProcessing = false;
+            }
         }
     }
 
-    private void StopPolling()
+    private async Task CancelAsync()
     {
-        _pollingTimer?.Dispose();
-        _pollingTimer = null;
+        Reset();
+        await OnCancel.InvokeAsync();
     }
 
-    private async Task CopyCodeToClipboardAsync()
+    private async Task DoneAsync()
     {
-        if (_deviceCodeResult?.UserCode != null && _clipboardModule != null)
+        Reset();
+        await OnComplete.InvokeAsync();
+    }
+
+    private void Reset()
+    {
+        _operation?.Cancel();
+        if (_sessionId != Guid.Empty)
         {
-            try
-            {
-                var success = await _clipboardModule.InvokeAsync<bool>("copyToClipboard", _deviceCodeResult.UserCode);
-                
-                if (success)
-                {
-                    _copyButtonText = "Copied!";
-                    await Task.Delay(2000);
-                    _copyButtonText = "Copy Code";
-                    StateHasChanged();
-                }
-            }
-            catch (Exception)
-            {
-                _copyButtonText = "Copy Failed";
-                await Task.Delay(2000);
-                _copyButtonText = "Copy Code";
-                StateHasChanged();
-            }
+            CredentialsService.CancelCredential(_sessionId);
         }
+
+        _operation?.Dispose();
+        _operation = null;
+        _isProcessing = false;
+        _sessionId = Guid.Empty;
+        _authResult = null;
+        _friendlyName = string.Empty;
+        _response = string.Empty;
+        _errorMessage = string.Empty;
+        _currentStep = Step.FriendlyName;
     }
 
     /// <inheritdoc/>
-    public async ValueTask DisposeAsync()
+    public void Dispose()
     {
+        Reset();
         GC.SuppressFinalize(this);
-        StopPolling();
-        
-        if (_clipboardModule != null)
-        {
-            await _clipboardModule.DisposeAsync();
-        }
     }
 }

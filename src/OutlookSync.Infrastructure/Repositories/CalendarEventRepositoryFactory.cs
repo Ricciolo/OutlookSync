@@ -1,16 +1,14 @@
-﻿using Microsoft.Extensions.Logging;
-using OutlookSync.Domain.Aggregates;
+﻿using OutlookSync.Domain.Aggregates;
 using OutlookSync.Domain.Repositories;
-using OutlookSync.Domain.ValueObjects;
 
 namespace OutlookSync.Infrastructure.Repositories;
 
 /// <summary>
 /// Factory implementation for creating calendar event repositories
 /// </summary>
-public class CalendarEventRepositoryFactory(
-    ILogger<ExchangeCalendarEventRepository> logger) : ICalendarEventRepositoryFactory
+public class CalendarEventRepositoryFactory(HttpClient httpClient) : ICalendarEventRepositoryFactory
 {
+    /// <inheritdoc/>
     public ICalendarEventRepository Create(Credential credential)
     {
         ArgumentNullException.ThrowIfNull(credential);
@@ -25,12 +23,6 @@ public class CalendarEventRepositoryFactory(
             throw new InvalidOperationException("Status data is missing");
         }
 
-        // Create Exchange calendar event repository
-        var repository = new ExchangeCalendarEventRepository(
-            credential,
-            logger,
-            RetryPolicy.CreateDefault());
-
-        return repository;
+        return new GraphCalendarEventRepository(credential, httpClient);
     }
 }

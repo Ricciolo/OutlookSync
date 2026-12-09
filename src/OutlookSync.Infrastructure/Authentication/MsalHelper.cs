@@ -10,17 +10,12 @@ public static class MsalHelper
     /// <summary>
     /// Office 365 Client ID for public client applications
     /// </summary>
-    public const string OfficeClientId = "d3590ed6-52b3-4102-aeff-aad2292ab01c";
-    
+    public const string OfficeClientId = "14d82eec-204b-4c2f-b7e8-296a70dab67e";
+
     /// <summary>
-    /// EWS (Exchange Web Services) scope for accessing user calendars
+    /// Gets the Graph delegated permissions. MSAL adds offline_access automatically.
     /// </summary>
-    private const string EwsScope = "https://outlook.office365.com/EWS.AccessAsUser.All";
-    
-    /// <summary>
-    /// Gets the required scopes for EWS calendar access
-    /// </summary>
-    public static string[] EwsScopes => [EwsScope];
+    public static string[] GraphScopes => ["https://graph.microsoft.com/Calendars.ReadWrite", "https://graph.microsoft.com/User.Read"];
     
     /// <summary>
     /// Creates a configured Public Client Application for interactive authentication
@@ -30,7 +25,8 @@ public static class MsalHelper
     {
         return PublicClientApplicationBuilder
             .Create(OfficeClientId)
-            .WithAuthority(AadAuthorityAudience.AzureAdMultipleOrgs)
+            .WithAuthority(AadAuthorityAudience.AzureAdAndPersonalMicrosoftAccount)
+            .WithRedirectUri("http://localhost")
             .Build();
     }
     

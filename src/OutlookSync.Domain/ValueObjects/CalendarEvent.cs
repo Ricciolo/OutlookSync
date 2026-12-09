@@ -100,6 +100,11 @@ public record CalendarEvent
     public string? OriginalEventId { get; init; }
 
     /// <summary>
+    /// Whether the original event identifier is an EWS identifier requiring source-mailbox reconciliation.
+    /// </summary>
+    public bool OriginalEventIdIsLegacy { get; init; }
+
+    /// <summary>
     /// Source calendar binding ID if this is a copied event
     /// </summary>
     public Guid? SourceCalendarBindingId { get; init; }    

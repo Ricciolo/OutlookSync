@@ -12,6 +12,28 @@ public interface ICalendarEventRepository
     /// </summary>
     /// <param name="cancellationToken">Cancellation token</param>
     Task InitAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Translates legacy EWS event identifiers in this repository's mailbox to Graph immutable identifiers.
+    /// </summary>
+    /// <param name="legacyEventIds">Distinct legacy identifiers belonging to this mailbox.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A complete mapping of every supplied identifier.</returns>
+    /// <exception cref="InvalidOperationException">Any identifier cannot be reconciled or translations are ambiguous.</exception>
+    Task<IReadOnlyDictionary<string, string>> TranslateLegacyEventIdsAsync(
+        IReadOnlyCollection<string> legacyEventIds,
+        CancellationToken cancellationToken = default) =>
+        throw new InvalidOperationException("This repository does not support legacy event identifier reconciliation.");
+
+    /// <summary>
+    /// Checks whether an immutable event identifier exists in the specified source calendar without a time-window restriction.
+    /// </summary>
+    /// <param name="eventExternalId">The Graph immutable event identifier.</param>
+    /// <param name="calendarExternalId">The source calendar identifier.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>False only when the calendar-scoped event lookup returns not found.</returns>
+    Task<bool> EventExistsAsync(string eventExternalId, string calendarExternalId, CancellationToken cancellationToken = default) =>
+        throw new InvalidOperationException("This repository does not support source event existence verification.");
     
     /// <summary>
     /// Gets all available calendars for the authenticated user

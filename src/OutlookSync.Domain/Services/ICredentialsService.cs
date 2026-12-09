@@ -3,39 +3,45 @@
 namespace OutlookSync.Domain.Services;
 
 /// <summary>
-/// Domain service for managing credential initialization and authentication using device code flow
+/// Domain service for managing interactive credential authentication.
 /// </summary>
 public interface ICredentialsService
 {
     /// <summary>
-    /// Initiates device code flow authentication and returns device code information
+    /// Initiates interactive authentication and returns the authorization URL.
     /// </summary>
     /// <param name="friendlyName">Friendly name for the credential</param>
     /// <param name="cancellationToken">Cancellation token</param>
-    /// <returns>A result containing device code information for user authentication</returns>
+    /// <returns>The authorization URL and session details.</returns>
     Task<DeviceCodeInitiationResult> InitializeCredentialAsync(
         string friendlyName,
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Initiates device code flow authentication for an existing credential.
+    /// Initiates interactive authentication for an existing credential.
     /// </summary>
     /// <param name="credential">The existing credential to update.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A result containing device code information for user authentication.</returns>
+    /// <returns>The authorization URL and session details.</returns>
     Task<DeviceCodeInitiationResult> ReauthenticateCredentialAsync(
         Credential credential,
         CancellationToken cancellationToken = default);
     
     /// <summary>
-    /// Completes the device code flow authentication and returns the initialized credential
+    /// Completes authentication using the redirect URI or authorization code.
     /// </summary>
     /// <param name="sessionId">The session ID returned from InitializeCredentialAsync</param>
+    /// <param name="response">The full redirect URI or authorization code from this session.</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>A result containing the initialized credential or error information</returns>
     Task<CredentialCompletionResult> CompleteCredentialAsync(
         Guid sessionId,
+        string response,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Cancels a pending authentication session.</summary>
+    /// <param name="sessionId">The session to cancel.</param>
+    void CancelCredential(Guid sessionId);
 
     /// <summary>
     /// Refreshes an existing credential using its serialized MSAL token cache.
@@ -49,7 +55,7 @@ public interface ICredentialsService
 }
 
 /// <summary>
-/// Result of device code flow initiation
+/// Result of interactive authentication initiation.
 /// </summary>
 public record DeviceCodeInitiationResult
 {
@@ -69,22 +75,12 @@ public record DeviceCodeInitiationResult
     public string? ErrorMessage { get; init; }
     
     /// <summary>
-    /// Gets the user code to be entered at the verification URL
+    /// Gets the authorization URL to open in the browser.
     /// </summary>
-    public string? UserCode { get; init; }
+    public string? AuthorizationUrl { get; init; }
     
     /// <summary>
-    /// Gets the verification URL where the user should authenticate
-    /// </summary>
-    public string? VerificationUrl { get; init; }
-    
-    /// <summary>
-    /// Gets the complete message to display to the user
-    /// </summary>
-    public string? Message { get; init; }
-    
-    /// <summary>
-    /// Gets the expiration time for the device code
+    /// Gets the expiration time for the authentication session.
     /// </summary>
     public DateTimeOffset? ExpiresOn { get; init; }
     
@@ -93,17 +89,13 @@ public record DeviceCodeInitiationResult
     /// </summary>
     public static DeviceCodeInitiationResult Success(
         Guid sessionId,
-        string userCode,
-        string verificationUrl,
-        string message,
+        string authorizationUrl,
         DateTimeOffset expiresOn) =>
         new()
         {
             SessionId = sessionId,
             IsSuccess = true,
-            UserCode = userCode,
-            VerificationUrl = verificationUrl,
-            Message = message,
+            AuthorizationUrl = authorizationUrl,
             ExpiresOn = expiresOn
         };
     
@@ -157,12 +149,12 @@ public record CredentialCompletionResult
     /// <summary>
     /// Creates a pending result (user hasn't completed authentication yet)
     /// </summary>
-    public static CredentialCompletionResult Pending() =>
+    public static CredentialCompletionResult Pending(string errorMessage = "User authentication is still pending") =>
         new()
         {
             IsSuccess = false,
             IsPending = true,
-            ErrorMessage = "User authentication is still pending"
+            ErrorMessage = errorMessage
         };
     
     /// <summary>
