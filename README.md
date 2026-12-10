@@ -52,6 +52,10 @@ a restart. Microsoft may require another sign-in if access is revoked or tenant
 policy requires it. Consent and availability of the Microsoft Graph PowerShell
 client depend on the tenant's policies.
 
+If Graph cannot find a legacy source ID, its target copy is preserved and the
+remaining events are synchronized. This can create duplicates; the binding reports
+the synchronization as partial until those legacy copies are resolved.
+
 The database contains unencrypted authentication token cache data. Restrict access to the
 database and its backups, and keep the database volume when restarting or
 recreating the container.

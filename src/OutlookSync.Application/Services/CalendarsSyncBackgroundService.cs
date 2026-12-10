@@ -18,6 +18,7 @@ public partial class CalendarsSyncBackgroundService(
     private readonly ConcurrentDictionary<Guid, BindingSyncState> _bindingStates = new();
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _bindingSemaphores = new();
     private int _activeSyncCount;
+    private int _disposed;
     private CancellationTokenSource? _scheduleCancellation;
 
     /// <summary>
@@ -336,6 +337,11 @@ public partial class CalendarsSyncBackgroundService(
 
     public override void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         // Cancel all scheduled tasks
         _scheduleCancellation?.Cancel();
         _scheduleCancellation?.Dispose();

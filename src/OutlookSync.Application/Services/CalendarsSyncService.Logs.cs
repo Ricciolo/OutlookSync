@@ -55,6 +55,9 @@ public partial class CalendarsSyncService
     [LoggerMessage(LogLevel.Information, "Found {CopiedEventCount} copied events in target calendar for binding {BindingName}")]
     private static partial void LogCopiedEventsFound(ILogger logger, int copiedEventCount, string bindingName);
 
+    [LoggerMessage(LogLevel.Warning, "Binding {BindingId} will preserve {SkippedCount} untranslatable legacy copies; synchronization may create duplicates")]
+    private static partial void LogSkippedLegacyCopies(ILogger logger, Guid bindingId, int skippedCount);
+
     [LoggerMessage(LogLevel.Debug, "Deleting orphaned event {EventSubject} (original ID: {OriginalId}) from target")]
     private static partial void LogDeletingOrphanedEvent(ILogger logger, string eventSubject, string? originalId);
 

@@ -320,6 +320,41 @@ public class CalendarsSyncServiceTests
     }
 
     [Fact]
+    public async Task SyncCalendarBindingAsync_UntranslatableLegacyCopy_IsPreservedAndReportsPartialSync()
+    {
+        var binding = CreateTestBinding("Calendar", true);
+        var known = CreateTestEvent("Known");
+        var unknown = CreateTestEvent("Unknown");
+        var knownCopy = known with { ExternalId = "known-copy", OriginalEventId = "legacy-known", OriginalEventIdIsLegacy = true };
+        var unresolvedCopy = unknown with { ExternalId = "unresolved-copy", OriginalEventId = "legacy-missing", OriginalEventIdIsLegacy = true };
+        var newCopy = unknown with { ExternalId = "new-copy", OriginalEventId = unknown.ExternalId };
+        var sourceCredential = CreateTestCredential();
+        var target = new Mock<ICalendarEventRepository>();
+        target.Setup(r => r.InitAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        target.SetupSequence(r => r.GetCopiedEventsAsync(binding.Id, binding.TargetCalendarExternalId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([knownCopy, unresolvedCopy])
+            .ReturnsAsync([knownCopy, unresolvedCopy, newCopy]);
+        target.Setup(r => r.AddAsync(It.IsAny<CalendarEvent>(), binding.TargetCalendarExternalId, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        SetupBindingMocks(binding, sourceCredential, CreateTestCredential(), [known, unknown], target);
+        Mock.Get(_mockCalendarEventRepositoryFactory.Object.Create(sourceCredential))
+            .Setup(r => r.TranslateLegacyEventIdsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, string> { ["legacy-known"] = known.ExternalId });
+
+        var first = await _service.SyncCalendarBindingAsync(binding.Id);
+        var second = await _service.SyncCalendarBindingAsync(binding.Id);
+
+        Assert.False(first.IsSuccess);
+        Assert.Equal(1, first.ItemsSynced);
+        Assert.Contains("duplicates may have been created", first.ErrorMessage);
+        Assert.False(second.IsSuccess);
+        Assert.Equal(0, second.ItemsSynced);
+        target.Verify(r => r.AddAsync(It.Is<CalendarEvent>(e => e.OriginalEventId == unknown.ExternalId), binding.TargetCalendarExternalId, It.IsAny<CancellationToken>()), Times.Once);
+        target.Verify(r => r.UpdateAsync(It.IsAny<CalendarEvent>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        target.Verify(r => r.DeleteAsync("unresolved-copy", It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task SyncCalendarBindingAsync_WhenTranslatedIdsCollide_DoesNotMutateTarget()
     {
         var binding = CreateTestBinding("Calendar", true);

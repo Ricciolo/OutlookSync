@@ -180,8 +180,14 @@ public partial class CalendarBindings : IDisposable
             
             if (triggered)
             {
-                _syncMessage = "All calendar bindings synchronized successfully";
-                _syncSuccess = true;
+                var errors = await CalendarBindingRepository.Query
+                    .Where(b => b.IsEnabled && b.LastSyncError != null)
+                    .Select(b => new { b.Name, b.LastSyncError })
+                    .ToListAsync();
+                _syncSuccess = errors.Count == 0;
+                _syncMessage = _syncSuccess
+                    ? "All calendar bindings synchronized successfully"
+                    : string.Join(" ", errors.Select(e => $"{e.Name}: {e.LastSyncError}"));
                 await LoadBindingsAsync();
                 await LoadScheduledBindingsAsync();
             }
@@ -223,10 +229,14 @@ public partial class CalendarBindings : IDisposable
             
             if (triggered)
             {
-                var binding = _bindings?.FirstOrDefault(b => b.Id == bindingId);
-                var bindingName = binding?.Name ?? "Binding";
-                _syncMessage = $"{bindingName} synchronized successfully";
-                _syncSuccess = true;
+                var status = await CalendarBindingRepository.Query
+                    .Where(b => b.Id == bindingId)
+                    .Select(b => new { b.Name, b.LastSyncError })
+                    .SingleOrDefaultAsync();
+                _syncSuccess = status != null && string.IsNullOrEmpty(status.LastSyncError);
+                _syncMessage = status == null
+                    ? "Calendar binding not found"
+                    : _syncSuccess ? $"{status.Name} synchronized successfully" : $"{status.Name}: {status.LastSyncError}";
                 await LoadBindingsAsync();
                 await LoadScheduledBindingsAsync();
             }

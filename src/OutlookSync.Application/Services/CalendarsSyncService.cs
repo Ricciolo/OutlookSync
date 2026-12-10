@@ -37,11 +37,11 @@ public partial class CalendarsSyncService(
             try
             {
                 var result = await SyncCalendarBindingAsync(binding.Id, cancellationToken);
+                totalEventsCopied += result.ItemsSynced;
                 
                 if (result.IsSuccess)
                 {
                     successful++;
-                    totalEventsCopied += result.ItemsSynced;
                 }
                 else
                 {
@@ -182,6 +182,7 @@ public partial class CalendarsSyncService(
                 : await sourceRepository.TranslateLegacyEventIdsAsync(legacyIds, cancellationToken);
 
             var copiesBySource = new Dictionary<string, Domain.ValueObjects.CalendarEvent>(StringComparer.Ordinal);
+            var skippedCopies = 0;
             foreach (var copy in storedCopies)
             {
                 var originalId = copy.OriginalEventId;
@@ -193,7 +194,13 @@ public partial class CalendarsSyncService(
 
                 if (copy.OriginalEventIdIsLegacy)
                 {
-                    if (!translatedIds.TryGetValue(originalId, out var translatedId) || string.IsNullOrWhiteSpace(translatedId))
+                    if (!translatedIds.TryGetValue(originalId, out var translatedId))
+                    {
+                        skippedCopies++;
+                        continue;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(translatedId))
                     {
                         throw new InvalidOperationException("A copied event could not be reconciled with its source mailbox.");
                     }
@@ -206,6 +213,11 @@ public partial class CalendarsSyncService(
                 {
                     throw new InvalidOperationException("Multiple copied events refer to the same source event; reconciliation is required.");
                 }
+            }
+
+            if (skippedCopies > 0)
+            {
+                LogSkippedLegacyCopies(logger, binding.Id, skippedCopies);
             }
 
             var sourceEventIds = originalEvents
@@ -302,6 +314,14 @@ public partial class CalendarsSyncService(
                     LogErrorDeletingEvent(logger, ex, copiedEvent.ExternalId, binding.Name);
                     throw;
                 }
+            }
+
+            if (skippedCopies > 0)
+            {
+                var warning = $"Synchronization partially completed: {skippedCopies} legacy copies could not be reconciled and were preserved. {eventsSynced} events were changed; duplicates may have been created.";
+                binding.RecordFailedSync(warning);
+                await calendarBindingRepository.UpdateAsync(binding, cancellationToken);
+                return new SyncResult { IsSuccess = false, ItemsSynced = eventsSynced, ErrorMessage = warning };
             }
 
             binding.RecordSuccessfulSync(eventsToSync.Count);

@@ -172,6 +172,7 @@ public sealed class GraphCalendarEventRepository(Credential credential, HttpClie
 
         Dictionary<string, string> mapping = new(StringComparer.Ordinal);
         HashSet<string> convertedIds = new(StringComparer.Ordinal);
+        HashSet<string> seen = new(StringComparer.Ordinal);
         foreach (var batch in requested.Chunk(1000))
         {
             JsonArray inputIds = [];
@@ -191,14 +192,32 @@ public sealed class GraphCalendarEventRepository(Credential credential, HttpClie
 
             foreach (JsonNode? node in results)
             {
-                if (node is not JsonObject result || result["error"] != null)
+                if (node is not JsonObject result)
                 {
                     throw new InvalidOperationException("An event identifier could not be reconciled in the source mailbox.");
                 }
 
                 var source = RequiredString(result, "sourceId");
+                if (!batchIds.Contains(source) || !seen.Add(source))
+                {
+                    throw new InvalidOperationException("Event ID translation returned ambiguous or unexpected identifiers.");
+                }
+
+                JsonNode? error = result["errorDetails"] ?? result["error"];
+                if (error is not null)
+                {
+                    if (error is JsonObject errorDetails && errorDetails["code"] is JsonValue codeValue &&
+                        codeValue.TryGetValue<string>(out var code) && code == "NotFound" &&
+                        result["targetId"] is null)
+                    {
+                        continue;
+                    }
+
+                    throw new InvalidOperationException("Microsoft Graph failed to translate a legacy event identifier.");
+                }
+
                 var target = RequiredString(result, "targetId");
-                if (string.IsNullOrWhiteSpace(target) || !batchIds.Contains(source) || !mapping.TryAdd(source, target) || !convertedIds.Add(target))
+                if (string.IsNullOrWhiteSpace(target) || !mapping.TryAdd(source, target) || !convertedIds.Add(target))
                 {
                     throw new InvalidOperationException("Event ID translation returned ambiguous or unexpected identifiers.");
                 }

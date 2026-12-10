@@ -112,6 +112,19 @@ public class GraphCalendarEventRepositoryTests
         Assert.Equal("graph-ews-1000", mapping["ews-1000"]);
     }
 
+    [Fact]
+    public async Task TranslateLegacyEventIdsAsync_NotFound_OmitsOnlyTheUntranslatableId()
+    {
+        GraphCalendarEventRepository repository = CreateRepository((_, _) =>
+            Json("""{"value":[{"sourceId":"one","errorDetails":{"code":"NotFound"}},{"sourceId":"two","targetId":"graph-two"}]}"""));
+
+        var mapping = await repository.TranslateLegacyEventIdsAsync(["one", "two"]);
+
+        Assert.Single(mapping);
+        Assert.Equal("graph-two", mapping["two"]);
+        Assert.False(mapping.ContainsKey("one"));
+    }
+
     [Theory]
     [InlineData("""{"value":[{"sourceId":"one","targetId":"graph-one"},{"sourceId":"two","error":{"code":"ErrorItemNotFound"}}]}""")]
     [InlineData("""{"value":[{"sourceId":"one","targetId":"graph-one"}]}""")]
@@ -119,6 +132,10 @@ public class GraphCalendarEventRepositoryTests
     [InlineData("""{"value":[{"sourceId":"one","targetId":"graph-one"},{"sourceId":"unexpected","targetId":"graph-two"}]}""")]
     [InlineData("""{"value":[{"sourceId":"one","targetId":"graph-one"},{"sourceId":"one","targetId":"graph-two"}]}""")]
     [InlineData("""{"value":[{"sourceId":"one","targetId":"graph-one"},{"sourceId":"two","targetId":""}]}""")]
+    [InlineData("""{"value":[{"sourceId":"one","errorDetails":{"code":"NotFound"}},{"sourceId":"one","targetId":"graph-one"}]}""")]
+    [InlineData("""{"value":[{"sourceId":"one","targetId":"graph-one"},{"sourceId":"two","errorDetails":{"code":"Forbidden"}}]}""")]
+    [InlineData("""{"value":[{"sourceId":"one","targetId":"graph-one"},{"sourceId":"two"}]}""")]
+    [InlineData("""{"value":[{"sourceId":"one","targetId":"graph-one"},{"sourceId":"two","targetId":"graph-two","errorDetails":{"code":"NotFound"}}]}""")]
     public async Task TranslateLegacyEventIdsAsync_IncompleteOrAmbiguousResult_FailsClosed(string response)
     {
         GraphCalendarEventRepository repository = CreateRepository((_, _) => Json(response));
