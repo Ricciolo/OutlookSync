@@ -380,8 +380,9 @@ public sealed class GraphCalendarEventRepository(Credential credential, HttpClie
             if (!response.IsSuccessStatusCode)
             {
                 var (code, requestId) = await ReadErrorDetailsAsync(response, cancellationToken).ConfigureAwait(false);
-                if (allowLegacyCalendarId && response.StatusCode == HttpStatusCode.BadRequest &&
-                    code is "ErrorInvalidIdMalformed" or "InvalidIdMalformed")
+                if (allowLegacyCalendarId &&
+                    response.StatusCode == HttpStatusCode.BadRequest &&
+                    code is null or "BadRequest" or "ErrorInvalidIdMalformed" or "InvalidIdMalformed")
                 {
                     return null;
                 }

@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using OutlookSync.Domain.Aggregates;
 using OutlookSync.Domain.ValueObjects;
 
@@ -85,7 +86,11 @@ public class CalendarBindingConfiguration : IEntityTypeConfiguration<CalendarBin
                         v => v.Split(',', StringSplitOptions.RemoveEmptyEntries)
                             .Select(s => Enum.Parse<RsvpResponse>(s.Trim()))
                             .ToArray()
-                    );
+                    )
+                    .Metadata.SetValueComparer(new ValueComparer<IReadOnlyCollection<RsvpResponse>>(
+                        (left, right) => left != null && right != null && left.SequenceEqual(right),
+                        collection => collection.Aggregate(0, (hash, response) => HashCode.Combine(hash, response.GetHashCode())),
+                        collection => collection.ToArray()));
             });
             
             // Configure StatusExclusionRule as owned
@@ -99,7 +104,11 @@ public class CalendarBindingConfiguration : IEntityTypeConfiguration<CalendarBin
                         v => v.Split(',', StringSplitOptions.RemoveEmptyEntries)
                             .Select(s => Enum.Parse<EventStatus>(s.Trim()))
                             .ToArray()
-                    );
+                    )
+                    .Metadata.SetValueComparer(new ValueComparer<IReadOnlyCollection<EventStatus>>(
+                        (left, right) => left != null && right != null && left.SequenceEqual(right),
+                        collection => collection.Aggregate(0, (hash, status) => HashCode.Combine(hash, status.GetHashCode())),
+                        collection => collection.ToArray()));
             });
             
             // Configure SyncInterval as owned

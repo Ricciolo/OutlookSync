@@ -196,6 +196,43 @@ public class CalendarBindingPersistenceTests : IDisposable
     }
 
     [Fact]
+    public async Task UpdateCalendarBinding_ChangingRsvpExclusions_ShouldPersist()
+    {
+        // Arrange
+        var binding = new CalendarBinding
+        {
+            Name = "Test Binding",
+            SourceCredentialId = Guid.CreateVersion7(),
+            SourceCalendarExternalId = "source-calendar-id",
+            TargetCredentialId = Guid.CreateVersion7(),
+            TargetCalendarExternalId = "target-calendar-id",
+            Configuration = CalendarBindingConfiguration.Default()
+        };
+
+        await _repository.AddAsync(binding);
+        await _context.SaveChangesAsync();
+
+        // Act
+        var updatedConfig = binding.Configuration with
+        {
+            RsvpExclusion = RsvpExclusionRule.Exclude(RsvpResponse.No, RsvpResponse.Maybe)
+        };
+        binding.UpdateConfiguration(updatedConfig);
+        await _repository.UpdateAsync(binding);
+        await _context.SaveChangesAsync();
+
+        // Clear context
+        _context.ChangeTracker.Clear();
+
+        // Assert
+        var updatedBinding = await _repository.GetByIdAsync(binding.Id);
+        Assert.NotNull(updatedBinding);
+        Assert.Equal(
+            [RsvpResponse.No, RsvpResponse.Maybe],
+            updatedBinding.Configuration.RsvpExclusion.ExcludedResponses);
+    }
+
+    [Fact]
     public async Task AddCalendarBinding_WithPrivacyFocusedConfig_ShouldPersistAllFields()
     {
         // Arrange

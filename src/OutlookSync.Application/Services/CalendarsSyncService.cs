@@ -49,6 +49,10 @@ public partial class CalendarsSyncService(
                     errors.Add($"Binding {binding.Name}: {result.ErrorMessage}");
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 failed++;
@@ -89,6 +93,10 @@ public partial class CalendarsSyncService(
         {
             await unitOfWork.SaveChangesAsync(cancellationToken);
             LogChangesSaved(logger, bindingId);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -303,6 +311,10 @@ public partial class CalendarsSyncService(
 
             return SyncResult.Success(eventsSynced);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             LogErrorSyncingBinding(logger, ex, binding.Id);
@@ -318,6 +330,9 @@ public partial class CalendarsSyncService(
                 await credentialRepository.UpdateAsync(sourceCredential, cancellationToken);
                 await credentialRepository.UpdateAsync(targetCredential, cancellationToken);
                 LogCredentialsUpdated(logger, binding.Name);
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {

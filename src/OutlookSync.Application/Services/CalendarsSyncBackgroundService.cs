@@ -279,6 +279,9 @@ public partial class CalendarsSyncBackgroundService(
                 LogSyncFailed(logger, bindingId, state.Binding.Name, result.ErrorMessage);
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
             LogSyncError(logger, ex, bindingId, state.Binding.Name);

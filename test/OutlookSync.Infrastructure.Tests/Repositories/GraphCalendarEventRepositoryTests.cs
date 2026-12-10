@@ -212,6 +212,7 @@ public class GraphCalendarEventRepositoryTests
     }
 
     [Theory]
+    [InlineData("BadRequest")]
     [InlineData("ErrorInvalidIdMalformed")]
     [InlineData("InvalidIdMalformed")]
     public async Task GetAllAsync_MalformedLegacyCalendarId_TranslatesAndVerifies(string code)
